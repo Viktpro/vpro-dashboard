@@ -26,7 +26,8 @@ telemetry_data = {
     "max_sound": 0,
     "trend": "—",
     "health": 100,
-    "forecast": "—"
+    "forecast": "—",
+    "acknowledged": False
 }
 detailed_log = []
 vibr_history = []
@@ -61,8 +62,7 @@ def calc_forecast(history, current):
         return "Недостаточно данных"
     recent = np.mean(history[-8:])
     mid = np.mean(history[-16:-8])
-    older = np.mean(history[-20:-16]) if len(history) >= 20 else mid
-    if not (recent > mid + 0.15 and mid >= older - 0.05):
+    if not (recent > mid + 0.15):
         return "Рост не наблюдается"
     rate = (recent - mid) / 8.0
     if rate < 0.015:
@@ -105,9 +105,37 @@ async def recalibrate():
             "max_sound": 0,
             "trend": "—",
             "health": 100,
-            "forecast": "—"
+            "forecast": "—",
+            "acknowledged": False
         })
     return {"status": "recalibrating"}
+
+@app.post("/api/acknowledge")
+async def acknowledge(request: Request):
+    data = await request.json()
+    employee = str(data.get("employee", "")).strip()
+    if not employee:
+        return {"status": "error", "message": "Введите номер сотрудника"}
+    with lock:
+        if telemetry_data["is_anomaly"]:
+            now_str = datetime.now().strftime("%H:%M:%S")
+            start_time = telemetry_data.get("anomaly_start") or "—"
+            telemetry_data["logs"].insert(0, {
+                "time": now_str,
+                "message": f"Подтверждено сотрудником {employee} ({start_time} — {now_str})",
+                "vibration": telemetry_data.get("vibr_mag", 0),
+                "sound": telemetry_data.get("sound", 0),
+                "temp": telemetry_data.get("temp", 0),
+                "employee": employee
+            })
+            telemetry_data["logs"] = telemetry_data["logs"][:30]
+            telemetry_data["is_anomaly"] = False
+            telemetry_data["acknowledged"] = True
+            telemetry_data["anomaly_start"] = None
+            telemetry_data["anomaly_start_ts"] = None
+            telemetry_data["level"] = "normal"
+            telemetry_data["ai_status"] = "СИСТЕМА В НОРМЕ"
+    return {"status": "acknowledged"}
 
 @app.post("/api/data")
 async def receive_data(request: Request):
@@ -179,13 +207,17 @@ async def receive_data(request: Request):
             if point_level != "normal":
                 telemetry_data["anomaly_streak"] += 1
                 telemetry_data["normal_streak"] = 0
+                if telemetry_data["acknowledged"] and telemetry_data["anomaly_streak"] >= 2:
+                    telemetry_data["acknowledged"] = False
             else:
                 telemetry_data["anomaly_streak"] = 0
                 telemetry_data["normal_streak"] += 1
+                if telemetry_data["normal_streak"] >= 3:
+                    telemetry_data["acknowledged"] = False
 
             was_anomaly = telemetry_data["is_anomaly"]
 
-            if not was_anomaly and telemetry_data["anomaly_streak"] >= ANOMALY_TRIGGER:
+            if not was_anomaly and not telemetry_data["acknowledged"] and telemetry_data["anomaly_streak"] >= ANOMALY_TRIGGER:
                 telemetry_data["is_anomaly"] = True
                 telemetry_data["anomaly_start"] = now_str
                 telemetry_data["anomaly_start_ts"] = now.timestamp()
@@ -265,14 +297,22 @@ async def export_logs():
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["=== СВОДКА ==="])
-    writer.writerow(["Время", "Событие", "Вибрация (g)", "Шум", "Температура"])
+    writer.writerow(["Время", "Событие", "Вибрация (g)", "Шум", "Температура", "Сотрудник"])
     for item in reversed(summary):
-        writer.writerow([item.get("time",""), item.get("message",""), item.get("vibration",""), item.get("sound",""), item.get("temp","")])
+        writer.writerow([
+            item.get("time",""), item.get("message",""),
+            item.get("vibration",""), item.get("sound",""),
+            item.get("temp",""), item.get("employee","")
+        ])
     writer.writerow([])
     writer.writerow(["=== ПОСЕКУНДНЫЕ ДАННЫЕ ==="])
     writer.writerow(["Время", "Уровень", "Вибрация (g)", "Шум", "Температура", "X", "Y", "Z"])
     for item in detailed:
-        writer.writerow([item.get("time",""), item.get("level",""), item.get("vibration",""), item.get("sound",""), item.get("temp",""), item.get("x",""), item.get("y",""), item.get("z","")])
+        writer.writerow([
+            item.get("time",""), item.get("level",""), item.get("vibration",""),
+            item.get("sound",""), item.get("temp",""), item.get("x",""),
+            item.get("y",""), item.get("z","")
+        ])
     filename = f"VPRO_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     return Response(content=output.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f"attachment; filename={filename}"})
@@ -291,6 +331,9 @@ body{margin:0;background:#070b10;color:#e8f0f7;font-family:Outfit,system-ui,sans
 header{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;flex-wrap:wrap;gap:10px}
 h1{margin:0;font-size:24px;font-weight:800}
 button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14px;border-radius:10px;cursor:pointer;font-weight:600;margin-left:6px}
+.ack-box{display:none;align-items:center;gap:8px}
+.ack-box.show{display:flex}
+.ack-box input{background:#0d151d;border:1px solid #2a4555;color:#e8f0f7;padding:10px 12px;border-radius:10px;width:140px;font-family:inherit}
 .status{background:#0f1a24;border:1px solid #1c2a38;border-radius:16px;padding:22px 26px;display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
 .status-title{font-size:24px;font-weight:800}
 .badge{padding:10px 16px;border-radius:12px;background:#0a1218;border:1px solid #2a3a48;font-weight:700}
@@ -310,10 +353,14 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
 <div class="shell">
 <header>
   <h1>V-PRO</h1>
-  <div>
-    <span id="conn" style="margin-right:12px;color:#7d8fa3">—</span>
+  <div style="display:flex;align-items:center;flex-wrap:wrap;gap:8px">
+    <span id="conn" style="margin-right:8px;color:#7d8fa3">—</span>
     <button onclick="recalibrate()">Перекалибровать</button>
     <button onclick="toggleSound()" id="soundBtn">Звук: ВЫКЛ</button>
+    <div class="ack-box" id="ackBox">
+      <input id="empInput" placeholder="№ сотрудника" maxlength="12">
+      <button onclick="acknowledge()">Подтвердить</button>
+    </div>
     <button onclick="downloadReport()">Отчёт</button>
   </div>
 </header>
@@ -367,6 +414,13 @@ function toggleSound(){
   if(soundEnabled)playBeep();
 }
 function downloadReport(){window.location.href="/api/export";}
+async function acknowledge(){
+  const emp=document.getElementById("empInput").value.trim();
+  if(!emp){alert("Введите номер сотрудника");return;}
+  await fetch("/api/acknowledge",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({employee:emp})});
+  document.getElementById("empInput").value="";
+  wasAnomaly=false;
+}
 async function recalibrate(){await fetch("/api/recalibrate",{method:"POST"});hist.fill(0);chart.update("none");wasAnomaly=false;}
 function updateLink(){
   if(!lastPacket)return;
@@ -395,6 +449,8 @@ async function update(){
     const dur=d.duration||0;
     document.getElementById("duration").textContent=d.is_anomaly?`Длительность: ${dur} сек`:"Длительность: —";
     if(d.last_update) lastPacket=Date.now();
+    const ackBox=document.getElementById("ackBox");
+    if(d.is_anomaly) ackBox.classList.add("show"); else ackBox.classList.remove("show");
     const badge=document.getElementById("badge");
     const level=d.level||"normal";
     const isAnom=!!d.is_anomaly;
