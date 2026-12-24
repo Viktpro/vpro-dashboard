@@ -13,7 +13,7 @@ telemetry_data = {
     "x": 0.0, "y": 0.0, "z": 9.8, "sound": 0, "temp": 0,
     "vibr_mag": 0.0, "ai_status": "ОЖИДАНИЕ ПРИБОРА...",
     "is_anomaly": False, "logs": [], "last_update": None,
-    "anomaly_streak": 0,
+    "anomaly_streak": 0, "normal_streak": 0,
     "baseline_vec": [0.0, 0.0, 9.8],
     "baseline_sound": 0
 }
@@ -22,9 +22,10 @@ clf = None
 is_calibrated = False
 lock = threading.Lock()
 
-ANOMALY_THRESHOLD = 3          # ~2–2.5 секунды
-VIBR_DEVIATION_LIMIT = 0.7
-SOUND_LIMIT = 100
+ANOMALY_TRIGGER = 2          # ~1.5–2 сек до тревоги
+NORMAL_HOLD = 6              # ~5 сек спокойствия до возврата в норму
+VIBR_DEVIATION_LIMIT = 0.6
+SOUND_LIMIT = 90
 CALIBRATION_SAMPLES = 8
 
 @app.post("/api/recalibrate")
@@ -38,6 +39,7 @@ async def recalibrate():
             "ai_status": "ОЖИДАНИЕ КАЛИБРОВКИ",
             "is_anomaly": False,
             "anomaly_streak": 0,
+            "normal_streak": 0,
             "logs": [],
             "baseline_vec": [0.0, 0.0, 9.8],
             "baseline_sound": 0
@@ -62,7 +64,7 @@ async def receive_data(request: Request):
             status_text = f"КАЛИБРОВКА ({n}/{CALIBRATION_SAMPLES})"
             if n >= CALIBRATION_SAMPLES:
                 X = np.array(calibration_buffer)
-                clf = IsolationForest(contamination=0.07, random_state=42, n_estimators=50)
+                clf = IsolationForest(contamination=0.08, random_state=42, n_estimators=40)
                 clf.fit(X)
                 base = np.mean(calibration_buffer, axis=0)
                 telemetry_data["baseline_vec"] = base[:3].tolist()
@@ -70,6 +72,7 @@ async def receive_data(request: Request):
                 is_calibrated = True
                 status_text = "СИСТЕМА В НОРМЕ"
                 telemetry_data["anomaly_streak"] = 0
+                telemetry_data["normal_streak"] = 0
         else:
             base_vec = np.array(telemetry_data["baseline_vec"])
             current_vec = np.array([x, y, z])
@@ -85,10 +88,21 @@ async def receive_data(request: Request):
 
             if is_point_anomaly:
                 telemetry_data["anomaly_streak"] += 1
+                telemetry_data["normal_streak"] = 0
             else:
                 telemetry_data["anomaly_streak"] = max(0, telemetry_data["anomaly_streak"] - 1)
+                telemetry_data["normal_streak"] += 1
 
-            is_anom = telemetry_data["anomaly_streak"] >= ANOMALY_THRESHOLD
+            # Вход в аномалию — быстро
+            if not telemetry_data["is_anomaly"] and telemetry_data["anomaly_streak"] >= ANOMALY_TRIGGER:
+                telemetry_data["is_anomaly"] = True
+
+            # Выход из аномалии — только после ~5 сек спокойствия
+            if telemetry_data["is_anomaly"] and telemetry_data["normal_streak"] >= NORMAL_HOLD:
+                telemetry_data["is_anomaly"] = False
+                telemetry_data["anomaly_streak"] = 0
+
+            is_anom = telemetry_data["is_anomaly"]
 
             if is_anom:
                 status_text = "ОБНАРУЖЕНО ОТКЛОНЕНИЕ"
@@ -112,7 +126,6 @@ async def receive_data(request: Request):
                 status_text = "СИСТЕМА В НОРМЕ"
 
             telemetry_data["vibr_mag"] = round(vibr_deviation, 2)
-            telemetry_data["is_anomaly"] = is_anom
 
         telemetry_data.update({
             "x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
@@ -203,27 +216,20 @@ const chart = new Chart(document.getElementById("chart"), {
   options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } }, scales: { x: { display: false }, y: { grid: { color: "#1c2a38" }, ticks: { color: "#7d8fa3" } } } }
 });
 
-function playSiren() {
+function playShortBeep() {
   if (!audioCtx || !soundEnabled) return;
   const now = audioCtx.currentTime;
-  const duration = 2.4;
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
-  osc.type = "sawtooth";
-  osc.frequency.setValueAtTime(480, now);
-  osc.frequency.linearRampToValueAtTime(1200, now + 0.3);
-  osc.frequency.linearRampToValueAtTime(480, now + 0.6);
-  osc.frequency.linearRampToValueAtTime(1200, now + 0.9);
-  osc.frequency.linearRampToValueAtTime(480, now + 1.2);
-  osc.frequency.linearRampToValueAtTime(1350, now + 1.6);
-  osc.frequency.linearRampToValueAtTime(600, now + 2.1);
-  gain.gain.setValueAtTime(0.2, now);
-  gain.gain.setValueAtTime(0.2, now + duration - 0.2);
-  gain.gain.exponentialRampToValueAtTime(0.01, now + duration);
+  osc.type = "square";
+  osc.frequency.setValueAtTime(880, now);
+  osc.frequency.setValueAtTime(660, now + 0.12);
+  gain.gain.setValueAtTime(0.18, now);
+  gain.gain.exponentialRampToValueAtTime(0.01, now + 0.35);
   osc.connect(gain);
   gain.connect(audioCtx.destination);
   osc.start(now);
-  osc.stop(now + duration);
+  osc.stop(now + 0.35);
 }
 
 function toggleSound() {
@@ -231,7 +237,7 @@ function toggleSound() {
   if (audioCtx.state === "suspended") audioCtx.resume();
   soundEnabled = !soundEnabled;
   document.getElementById("soundBtn").textContent = soundEnabled ? "Звук: ВКЛ" : "Звук: ВЫКЛ";
-  if (soundEnabled) playSiren();
+  if (soundEnabled) playShortBeep();
 }
 
 async function recalibrate() {
@@ -253,13 +259,13 @@ async function update() {
     const badge = document.getElementById("badge");
     const isAnom = !!d.is_anomaly;
 
-    if (isAnom && !wasAnomaly) playSiren();
+    if (isAnom && !wasAnomaly) playShortBeep();
     wasAnomaly = isAnom;
 
     if (isAnom) {
       badge.className = "badge danger";
       badge.textContent = "ОТКЛОНЕНИЕ";
-      document.getElementById("statusDesc").textContent = "Зафиксировано устойчивое отклонение";
+      document.getElementById("statusDesc").textContent = "Зафиксировано отклонение";
     } else if ((d.ai_status||"").includes("КАЛИБРОВКА")) {
       badge.className = "badge";
       badge.textContent = "КАЛИБРОВКА";
@@ -280,7 +286,7 @@ async function update() {
       : "Пока пусто";
   } catch(e) { document.getElementById("conn").textContent = "OFFLINE"; }
 }
-setInterval(update, 500);
+setInterval(update, 400);
 update();
 </script>
 </body>
