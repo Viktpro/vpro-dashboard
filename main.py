@@ -195,17 +195,29 @@ const chart = new Chart(document.getElementById("chart"), {
 
 function playBeep() {
   if (!audioCtx) return;
+  const now = audioCtx.currentTime;
+  const duration = 2.4;
+
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
-  osc.type = "square";
-  osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-  osc.frequency.exponentialRampToValueAtTime(440, audioCtx.currentTime + 0.25);
-  gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
-  gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.4);
+
+  osc.type = "sawtooth";
+  osc.frequency.setValueAtTime(550, now);
+  osc.frequency.linearRampToValueAtTime(1300, now + 0.35);
+  osc.frequency.linearRampToValueAtTime(550, now + 0.7);
+  osc.frequency.linearRampToValueAtTime(1300, now + 1.05);
+  osc.frequency.linearRampToValueAtTime(550, now + 1.4);
+  osc.frequency.linearRampToValueAtTime(1400, now + 1.8);
+  osc.frequency.linearRampToValueAtTime(700, now + 2.2);
+
+  gain.gain.setValueAtTime(0.2, now);
+  gain.gain.setValueAtTime(0.2, now + duration - 0.25);
+  gain.gain.exponentialRampToValueAtTime(0.01, now + duration);
+
   osc.connect(gain);
   gain.connect(audioCtx.destination);
-  osc.start();
-  osc.stop(audioCtx.currentTime + 0.4);
+  osc.start(now);
+  osc.stop(now + duration);
 }
 
 function unlockAndTest() {
