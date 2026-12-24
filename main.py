@@ -22,10 +22,10 @@ clf = None
 is_calibrated = False
 lock = threading.Lock()
 
-ANOMALY_THRESHOLD = 4
-VIBR_DEVIATION_LIMIT = 1.2
-SOUND_LIMIT = 150
-CALIBRATION_SAMPLES = 12
+ANOMALY_THRESHOLD = 3          # быстрее срабатывание
+VIBR_DEVIATION_LIMIT = 0.9     # чувствительнее к вибрации
+SOUND_LIMIT = 120
+CALIBRATION_SAMPLES = 8        # быстрее калибровка
 
 @app.post("/api/recalibrate")
 async def recalibrate():
@@ -62,7 +62,7 @@ async def receive_data(request: Request):
             status_text = f"КАЛИБРОВКА ({n}/{CALIBRATION_SAMPLES})"
             if n >= CALIBRATION_SAMPLES:
                 X = np.array(calibration_buffer)
-                clf = IsolationForest(contamination=0.05, random_state=42, n_estimators=80)
+                clf = IsolationForest(contamination=0.06, random_state=42, n_estimators=60)
                 clf.fit(X)
                 base = np.mean(calibration_buffer, axis=0)
                 telemetry_data["baseline_vec"] = base[:3].tolist()
@@ -81,7 +81,7 @@ async def receive_data(request: Request):
             if is_point_anomaly:
                 telemetry_data["anomaly_streak"] += 1
             else:
-                telemetry_data["anomaly_streak"] = max(0, telemetry_data["anomaly_streak"] - 2)
+                telemetry_data["anomaly_streak"] = max(0, telemetry_data["anomaly_streak"] - 1)
 
             is_anom = telemetry_data["anomaly_streak"] >= ANOMALY_THRESHOLD
 
@@ -154,13 +154,13 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
     <div>
       <span id="conn" style="margin-right:14px;color:#7d8fa3">—</span>
       <button onclick="recalibrate()">Перекалибровать</button>
-      <button onclick="unlockAndTest()" id="soundBtn">Включить звук</button>
+      <button onclick="toggleSound()" id="soundBtn">Звук: ВЫКЛ</button>
     </div>
   </header>
   <div class="status">
     <div>
       <div class="status-title" id="statusTitle">Ожидание данных</div>
-      <div style="color:#7d8fa3;margin-top:6px" id="statusDesc">Нажми «Включить звук», затем откалибруй</div>
+      <div style="color:#7d8fa3;margin-top:6px" id="statusDesc">Положи плату неподвижно и откалибруй</div>
     </div>
     <div class="badge" id="badge">INIT</div>
   </div>
@@ -193,41 +193,37 @@ const chart = new Chart(document.getElementById("chart"), {
   options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } }, scales: { x: { display: false }, y: { grid: { color: "#1c2a38" }, ticks: { color: "#7d8fa3" } } } }
 });
 
-function playBeep() {
-  if (!audioCtx) return;
+function playSiren() {
+  if (!audioCtx || !soundEnabled) return;
   const now = audioCtx.currentTime;
-  const duration = 2.4;
-
+  const duration = 2.2;
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
-
   osc.type = "sawtooth";
-  osc.frequency.setValueAtTime(550, now);
-  osc.frequency.linearRampToValueAtTime(1300, now + 0.35);
-  osc.frequency.linearRampToValueAtTime(550, now + 0.7);
-  osc.frequency.linearRampToValueAtTime(1300, now + 1.05);
-  osc.frequency.linearRampToValueAtTime(550, now + 1.4);
-  osc.frequency.linearRampToValueAtTime(1400, now + 1.8);
-  osc.frequency.linearRampToValueAtTime(700, now + 2.2);
-
-  gain.gain.setValueAtTime(0.2, now);
-  gain.gain.setValueAtTime(0.2, now + duration - 0.25);
+  osc.frequency.setValueAtTime(520, now);
+  osc.frequency.linearRampToValueAtTime(1250, now + 0.3);
+  osc.frequency.linearRampToValueAtTime(520, now + 0.6);
+  osc.frequency.linearRampToValueAtTime(1250, now + 0.9);
+  osc.frequency.linearRampToValueAtTime(520, now + 1.2);
+  osc.frequency.linearRampToValueAtTime(1350, now + 1.6);
+  osc.frequency.linearRampToValueAtTime(650, now + 2.0);
+  gain.gain.setValueAtTime(0.18, now);
+  gain.gain.setValueAtTime(0.18, now + duration - 0.2);
   gain.gain.exponentialRampToValueAtTime(0.01, now + duration);
-
   osc.connect(gain);
   gain.connect(audioCtx.destination);
   osc.start(now);
   osc.stop(now + duration);
 }
 
-function unlockAndTest() {
+function toggleSound() {
   if (!audioCtx) {
     audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   }
   if (audioCtx.state === "suspended") audioCtx.resume();
-  soundEnabled = true;
-  document.getElementById("soundBtn").textContent = "Звук включён";
-  playBeep();
+  soundEnabled = !soundEnabled;
+  document.getElementById("soundBtn").textContent = soundEnabled ? "Звук: ВКЛ" : "Звук: ВЫКЛ";
+  if (soundEnabled) playSiren();
 }
 
 async function recalibrate() {
@@ -249,9 +245,7 @@ async function update() {
     const badge = document.getElementById("badge");
     const isAnom = !!d.is_anomaly;
 
-    if (isAnom && !wasAnomaly && soundEnabled) {
-      playBeep();
-    }
+    if (isAnom && !wasAnomaly) playSiren();
     wasAnomaly = isAnom;
 
     if (isAnom) {
@@ -278,7 +272,7 @@ async function update() {
       : "Пока пусто";
   } catch(e) { document.getElementById("conn").textContent = "OFFLINE"; }
 }
-setInterval(update, 600);
+setInterval(update, 500);
 update();
 </script>
 </body>
