@@ -22,10 +22,10 @@ clf = None
 is_calibrated = False
 lock = threading.Lock()
 
-ANOMALY_THRESHOLD = 3          # быстрее срабатывание
-VIBR_DEVIATION_LIMIT = 0.9     # чувствительнее к вибрации
-SOUND_LIMIT = 120
-CALIBRATION_SAMPLES = 8        # быстрее калибровка
+ANOMALY_THRESHOLD = 3          # ~2–2.5 секунды
+VIBR_DEVIATION_LIMIT = 0.7
+SOUND_LIMIT = 100
+CALIBRATION_SAMPLES = 8
 
 @app.post("/api/recalibrate")
 async def recalibrate():
@@ -62,7 +62,7 @@ async def receive_data(request: Request):
             status_text = f"КАЛИБРОВКА ({n}/{CALIBRATION_SAMPLES})"
             if n >= CALIBRATION_SAMPLES:
                 X = np.array(calibration_buffer)
-                clf = IsolationForest(contamination=0.06, random_state=42, n_estimators=60)
+                clf = IsolationForest(contamination=0.07, random_state=42, n_estimators=50)
                 clf.fit(X)
                 base = np.mean(calibration_buffer, axis=0)
                 telemetry_data["baseline_vec"] = base[:3].tolist()
@@ -76,7 +76,12 @@ async def receive_data(request: Request):
             vibr_deviation = float(np.linalg.norm(current_vec - base_vec))
             sound_diff = abs(sound - telemetry_data["baseline_sound"])
             prediction = clf.predict([sample])[0]
-            is_point_anomaly = (prediction == -1 or vibr_deviation > VIBR_DEVIATION_LIMIT or sound_diff > SOUND_LIMIT)
+
+            is_point_anomaly = (
+                prediction == -1 or
+                vibr_deviation > VIBR_DEVIATION_LIMIT or
+                sound_diff > SOUND_LIMIT
+            )
 
             if is_point_anomaly:
                 telemetry_data["anomaly_streak"] += 1
@@ -90,12 +95,17 @@ async def receive_data(request: Request):
                 now_str = datetime.now().strftime("%H:%M:%S")
                 if not telemetry_data["logs"] or telemetry_data["logs"][0]["time"] != now_str:
                     reasons = []
-                    if vibr_deviation > VIBR_DEVIATION_LIMIT: reasons.append("вибрация")
-                    if sound_diff > SOUND_LIMIT: reasons.append("шум")
+                    if vibr_deviation > VIBR_DEVIATION_LIMIT:
+                        reasons.append("вибрация")
+                    if sound_diff > SOUND_LIMIT:
+                        reasons.append("шум")
                     msg = "Отклонение: " + " + ".join(reasons) if reasons else "Отклонение"
                     telemetry_data["logs"].insert(0, {
-                        "time": now_str, "message": msg,
-                        "vibration": round(vibr_deviation, 2), "sound": sound, "temp": temp
+                        "time": now_str,
+                        "message": msg,
+                        "vibration": round(vibr_deviation, 2),
+                        "sound": sound,
+                        "temp": temp
                     })
                     telemetry_data["logs"] = telemetry_data["logs"][:25]
             else:
@@ -196,19 +206,19 @@ const chart = new Chart(document.getElementById("chart"), {
 function playSiren() {
   if (!audioCtx || !soundEnabled) return;
   const now = audioCtx.currentTime;
-  const duration = 2.2;
+  const duration = 2.4;
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
   osc.type = "sawtooth";
-  osc.frequency.setValueAtTime(520, now);
-  osc.frequency.linearRampToValueAtTime(1250, now + 0.3);
-  osc.frequency.linearRampToValueAtTime(520, now + 0.6);
-  osc.frequency.linearRampToValueAtTime(1250, now + 0.9);
-  osc.frequency.linearRampToValueAtTime(520, now + 1.2);
+  osc.frequency.setValueAtTime(480, now);
+  osc.frequency.linearRampToValueAtTime(1200, now + 0.3);
+  osc.frequency.linearRampToValueAtTime(480, now + 0.6);
+  osc.frequency.linearRampToValueAtTime(1200, now + 0.9);
+  osc.frequency.linearRampToValueAtTime(480, now + 1.2);
   osc.frequency.linearRampToValueAtTime(1350, now + 1.6);
-  osc.frequency.linearRampToValueAtTime(650, now + 2.0);
-  gain.gain.setValueAtTime(0.18, now);
-  gain.gain.setValueAtTime(0.18, now + duration - 0.2);
+  osc.frequency.linearRampToValueAtTime(600, now + 2.1);
+  gain.gain.setValueAtTime(0.2, now);
+  gain.gain.setValueAtTime(0.2, now + duration - 0.2);
   gain.gain.exponentialRampToValueAtTime(0.01, now + duration);
   osc.connect(gain);
   gain.connect(audioCtx.destination);
@@ -217,9 +227,7 @@ function playSiren() {
 }
 
 function toggleSound() {
-  if (!audioCtx) {
-    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-  }
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   if (audioCtx.state === "suspended") audioCtx.resume();
   soundEnabled = !soundEnabled;
   document.getElementById("soundBtn").textContent = soundEnabled ? "Звук: ВКЛ" : "Звук: ВЫКЛ";
