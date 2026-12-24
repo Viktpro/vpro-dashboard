@@ -24,10 +24,13 @@ telemetry_data = {
     "anomaly_start_ts": None,
     "max_vibr": 0.0,
     "max_sound": 0,
-    "trend": "—"
+    "trend": "—",
+    "health": 100,
+    "forecast": "—"
 }
 detailed_log = []
 vibr_history = []
+health_smooth = 100.0
 calibration_buffer = []
 clf = None
 is_calibrated = False
@@ -41,13 +44,48 @@ ANOMALY_TRIGGER = 3
 NORMAL_HOLD = 7
 CALIBRATION_SAMPLES = 10
 
+def calc_health_raw(vibr, sound_diff, trend):
+    score = 100.0
+    if vibr > 0.35:
+        score -= min(42, (vibr - 0.35) * 20)
+    if sound_diff > 50:
+        score -= min(22, (sound_diff - 50) * 0.12)
+    if trend == "Вибрация растёт":
+        score -= 10
+    elif trend == "Вибрация снижается":
+        score += 3
+    return max(0.0, min(100.0, score))
+
+def calc_forecast(history, current):
+    if len(history) < 20:
+        return "Недостаточно данных"
+    recent = np.mean(history[-8:])
+    mid = np.mean(history[-16:-8])
+    older = np.mean(history[-20:-16]) if len(history) >= 20 else mid
+    if not (recent > mid + 0.15 and mid >= older - 0.05):
+        return "Рост не наблюдается"
+    rate = (recent - mid) / 8.0
+    if rate < 0.015:
+        return "Рост не наблюдается"
+    remaining = CRIT_VIBR - current
+    if remaining <= 0.05:
+        return "Критический уровень близок"
+    samples = remaining / rate
+    minutes = samples * 0.28 / 60.0
+    if minutes > 45:
+        return "Более 45 мин"
+    if minutes < 0.8:
+        return "Менее 1 мин"
+    return f"~{int(round(minutes))} мин"
+
 @app.post("/api/recalibrate")
 async def recalibrate():
-    global calibration_buffer, clf, is_calibrated, detailed_log, vibr_history
+    global calibration_buffer, clf, is_calibrated, detailed_log, vibr_history, health_smooth
     with lock:
         calibration_buffer.clear()
         detailed_log.clear()
         vibr_history.clear()
+        health_smooth = 100.0
         clf = None
         is_calibrated = False
         telemetry_data.update({
@@ -65,13 +103,15 @@ async def recalibrate():
             "anomaly_start_ts": None,
             "max_vibr": 0.0,
             "max_sound": 0,
-            "trend": "—"
+            "trend": "—",
+            "health": 100,
+            "forecast": "—"
         })
     return {"status": "recalibrating"}
 
 @app.post("/api/data")
 async def receive_data(request: Request):
-    global telemetry_data, calibration_buffer, clf, is_calibrated, detailed_log, vibr_history
+    global telemetry_data, calibration_buffer, clf, is_calibrated, detailed_log, vibr_history, health_smooth
     payload = await request.json()
     x = float(payload.get("x", 0))
     y = float(payload.get("y", 0))
@@ -109,20 +149,25 @@ async def receive_data(request: Request):
             telemetry_data["max_sound"] = max(telemetry_data["max_sound"], sound)
 
             vibr_history.append(vibr_deviation)
-            if len(vibr_history) > 40:
-                vibr_history = vibr_history[-40:]
+            if len(vibr_history) > 60:
+                vibr_history = vibr_history[-60:]
 
-            if len(vibr_history) >= 12:
-                recent = np.mean(vibr_history[-6:])
-                older = np.mean(vibr_history[-12:-6])
-                if recent > older + 0.25:
+            if len(vibr_history) >= 14:
+                recent = np.mean(vibr_history[-7:])
+                older = np.mean(vibr_history[-14:-7])
+                if recent > older + 0.2:
                     telemetry_data["trend"] = "Вибрация растёт"
-                elif recent < older - 0.25:
+                elif recent < older - 0.2:
                     telemetry_data["trend"] = "Вибрация снижается"
                 else:
                     telemetry_data["trend"] = "Вибрация стабильна"
             else:
                 telemetry_data["trend"] = "Сбор данных"
+
+            raw_health = calc_health_raw(vibr_deviation, sound_diff, telemetry_data["trend"])
+            health_smooth = health_smooth * 0.82 + raw_health * 0.18
+            telemetry_data["health"] = int(round(health_smooth))
+            telemetry_data["forecast"] = calc_forecast(vibr_history, vibr_deviation)
 
             if vibr_deviation > CRIT_VIBR or sound_diff > CRIT_SOUND:
                 point_level = "critical"
@@ -203,8 +248,7 @@ async def receive_data(request: Request):
             "sound": sound, "temp": temp,
             "ai_status": status_text,
             "last_update": now_str,
-            "duration": duration,
-            "thresholds": {"warn_vibr": WARN_VIBR, "crit_vibr": CRIT_VIBR}
+            "duration": duration
         })
     return {"status": "ok"}
 
@@ -251,15 +295,17 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
 .status-title{font-size:24px;font-weight:800}
 .badge{padding:10px 16px;border-radius:12px;background:#0a1218;border:1px solid #2a3a48;font-weight:700}
 .badge.ok{color:#00e676}.badge.warn{color:#ffc107}.badge.danger{color:#ff5252}
-.metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
+.metrics{display:grid;grid-template-columns:repeat(5,1fr);gap:12px;margin-bottom:16px}
 .card{background:#101820;border:1px solid #1c2a38;border-radius:14px;padding:16px}
 .card .val{font-family:'JetBrains Mono',monospace;font-size:26px;font-weight:700;margin-top:4px}
 .card .sub{font-size:12px;color:#7d8fa3;margin-top:4px}
+.health-good{color:#00e676}.health-mid{color:#ffc107}.health-bad{color:#ff5252}
 .grid{display:grid;grid-template-columns:1.6fr 1fr;gap:14px}
 .panel{background:#101820;border:1px solid #1c2a38;border-radius:14px;padding:16px}
-.chart{height:230px}
+.chart{height:220px}
 .info{font-size:13px;color:#7d8fa3;margin-bottom:12px;display:flex;gap:18px;flex-wrap:wrap}
-@media(max-width:900px){.metrics{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}}
+.forecast{font-size:14px;margin-top:8px;color:#a0b4c8}
+@media(max-width:1000px){.metrics{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}}
 </style></head><body>
 <div class="shell">
 <header>
@@ -281,16 +327,18 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
   <div>
     <div class="status-title" id="statusTitle">Ожидание данных</div>
     <div style="color:#7d8fa3;margin-top:4px" id="statusDesc">Положи плату и откалибруй</div>
+    <div class="forecast" id="forecast">Прогноз: —</div>
   </div>
   <div class="badge" id="badge">INIT</div>
 </div>
 <div class="metrics">
+  <div class="card">Индекс состояния<div class="val" id="health">100</div><div class="sub">0–100</div></div>
   <div class="card">Отклонение<div class="val" id="vibr">0.00</div><div class="sub" id="base">база —</div></div>
-  <div class="card">Шум<div class="val" id="sound">0</div><div class="sub">порог 90 / 200</div></div>
+  <div class="card">Шум<div class="val" id="sound">0</div></div>
   <div class="card">Макс. вибр.<div class="val" id="maxv">0.00</div></div>
   <div class="card">Обновл.<div class="val" id="upd" style="font-size:20px">—</div></div>
 </div>
-<div class="info" id="thresholds">Пороги: отклонение > 0.8 g · критическое > 1.8 g</div>
+<div class="info">Пороги: отклонение > 0.8 g · критическое > 1.8 g</div>
 <div class="grid">
   <div class="panel"><div style="margin-bottom:8px;font-weight:600">Отклонение вибрации</div><div class="chart"><canvas id="chart"></canvas></div></div>
   <div class="panel"><div style="margin-bottom:8px;font-weight:600">События</div><div id="logs" style="color:#7d8fa3">Пока пусто</div></div>
@@ -307,9 +355,9 @@ const chart=new Chart(document.getElementById("chart"),{
 function playBeep(){
   if(!audioCtx||!soundEnabled)return;
   const n=audioCtx.currentTime,o=audioCtx.createOscillator(),g=audioCtx.createGain();
-  o.type="square";o.frequency.setValueAtTime(740,n);o.frequency.setValueAtTime(440,n+0.07);
-  g.gain.setValueAtTime(0.12,n);g.gain.exponentialRampToValueAtTime(0.01,n+0.16);
-  o.connect(g);g.connect(audioCtx.destination);o.start(n);o.stop(n+0.16);
+  o.type="square";o.frequency.setValueAtTime(700,n);o.frequency.setValueAtTime(400,n+0.06);
+  g.gain.setValueAtTime(0.1,n);g.gain.exponentialRampToValueAtTime(0.01,n+0.14);
+  o.connect(g);g.connect(audioCtx.destination);o.start(n);o.stop(n+0.14);
 }
 function toggleSound(){
   if(!audioCtx)audioCtx=new(window.AudioContext||window.webkitAudioContext)();
@@ -331,6 +379,10 @@ async function update(){
   try{
     const d=await(await fetch("/api/current")).json();
     document.getElementById("conn").textContent="ONLINE";
+    const h=d.health??100;
+    const healthEl=document.getElementById("health");
+    healthEl.textContent=h;
+    healthEl.className="val "+(h>=75?"health-good":h>=45?"health-mid":"health-bad");
     document.getElementById("vibr").textContent=Number(d.vibr_mag||0).toFixed(2);
     document.getElementById("base").textContent=`база ${Number(d.baseline_vibr||0).toFixed(2)} g`;
     document.getElementById("sound").textContent=d.sound||0;
@@ -338,6 +390,7 @@ async function update(){
     document.getElementById("upd").textContent=d.last_update||"—";
     document.getElementById("statusTitle").textContent=d.ai_status||"";
     document.getElementById("trend").textContent="Тренд: "+(d.trend||"—");
+    document.getElementById("forecast").textContent="Прогноз: "+(d.forecast||"—");
     document.getElementById("events").textContent="Событий: "+(d.event_count||0);
     const dur=d.duration||0;
     document.getElementById("duration").textContent=d.is_anomaly?`Длительность: ${dur} сек`:"Длительность: —";
