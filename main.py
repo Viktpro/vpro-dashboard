@@ -333,7 +333,7 @@ h1{margin:0;font-size:24px;font-weight:800}
 button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14px;border-radius:10px;cursor:pointer;font-weight:600;margin-left:6px}
 .ack-box{display:none;align-items:center;gap:8px}
 .ack-box.show{display:flex}
-.ack-box input{background:#0d151d;border:1px solid #2a4555;color:#e8f0f7;padding:10px 12px;border-radius:10px;width:140px;font-family:inherit}
+input{background:#0d151d;border:1px solid #2a4555;color:#e8f0f7;padding:10px 12px;border-radius:10px;font-family:inherit}
 .status{background:#0f1a24;border:1px solid #1c2a38;border-radius:16px;padding:22px 26px;display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
 .status-title{font-size:24px;font-weight:800}
 .badge{padding:10px 16px;border-radius:12px;background:#0a1218;border:1px solid #2a3a48;font-weight:700}
@@ -358,9 +358,11 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
     <button onclick="recalibrate()">Перекалибровать</button>
     <button onclick="toggleSound()" id="soundBtn">Звук: ВЫКЛ</button>
     <div class="ack-box" id="ackBox">
-      <input id="empInput" placeholder="№ сотрудника" maxlength="12">
+      <input id="empInput" placeholder="№ сотрудника" maxlength="12" style="width:130px">
       <button onclick="acknowledge()">Подтвердить</button>
     </div>
+    <input id="phoneInput" placeholder="Номер для звонка" style="width:150px">
+    <button onclick="callNumber()">Позвонить</button>
     <button onclick="downloadReport()">Отчёт</button>
   </div>
 </header>
@@ -414,6 +416,11 @@ function toggleSound(){
   if(soundEnabled)playBeep();
 }
 function downloadReport(){window.location.href="/api/export";}
+function callNumber(){
+  const phone=document.getElementById("phoneInput").value.trim().replace(/[^0-9+]/g,"");
+  if(!phone||phone.length<5){alert("Введите корректный номер");return;}
+  window.location.href="tel:"+phone;
+}
 async function acknowledge(){
   const emp=document.getElementById("empInput").value.trim();
   if(!emp){alert("Введите номер сотрудника");return;}
