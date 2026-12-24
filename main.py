@@ -168,6 +168,7 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
     <div>
       <span id="conn" style="margin-right:14px;color:#7d8fa3">—</span>
       <button onclick="recalibrate()">Перекалибровать</button>
+      <button onclick="toggleSound()" id="soundBtn">Звук: ВКЛ</button>
     </div>
   </header>
   <div class="status">
@@ -196,12 +197,47 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
 </div>
 <script>
 const hist = Array(60).fill(0);
+let soundEnabled = true;
+let wasAnomaly = false;
+let audioCtx = null;
+
 const chart = new Chart(document.getElementById("chart"), {
   type: "line",
   data: { labels: Array(60).fill(""), datasets: [{ data: hist, borderColor: "#00e5ff", backgroundColor: "rgba(0,229,255,0.08)", fill: true, borderWidth: 2.5, pointRadius: 0, tension: 0.3 }] },
   options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } }, scales: { x: { display: false }, y: { grid: { color: "#1c2a38" }, ticks: { color: "#7d8fa3" } } } }
 });
-async function recalibrate() { await fetch("/api/recalibrate", { method: "POST" }); hist.fill(0); chart.update("none"); }
+
+function initAudio() {
+  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+}
+
+function playAlarm() {
+  if (!soundEnabled) return;
+  initAudio();
+  const osc = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  osc.type = "square";
+  osc.frequency.setValueAtTime(880, audioCtx.currentTime);
+  osc.frequency.setValueAtTime(660, audioCtx.currentTime + 0.15);
+  gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
+  gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.4);
+  osc.connect(gain);
+  gain.connect(audioCtx.destination);
+  osc.start();
+  osc.stop(audioCtx.currentTime + 0.4);
+}
+
+function toggleSound() {
+  soundEnabled = !soundEnabled;
+  document.getElementById("soundBtn").textContent = soundEnabled ? "Звук: ВКЛ" : "Звук: ВЫКЛ";
+}
+
+async function recalibrate() {
+  await fetch("/api/recalibrate", { method: "POST" });
+  hist.fill(0); chart.update("none");
+  wasAnomaly = false;
+}
+
 async function update() {
   try {
     const d = await (await fetch("/api/current")).json();
@@ -211,8 +247,16 @@ async function update() {
     document.getElementById("temp").textContent = d.temp||0;
     document.getElementById("upd").textContent = d.last_update||"—";
     document.getElementById("statusTitle").textContent = d.ai_status||"";
+
     const badge = document.getElementById("badge");
-    if (d.is_anomaly) {
+    const isAnom = !!d.is_anomaly;
+
+    if (isAnom && !wasAnomaly) {
+      playAlarm();
+    }
+    wasAnomaly = isAnom;
+
+    if (isAnom) {
       badge.className = "badge danger";
       badge.textContent = "ОТКЛОНЕНИЕ";
       document.getElementById("statusDesc").textContent = "Зафиксировано устойчивое отклонение";
@@ -225,16 +269,19 @@ async function update() {
       badge.textContent = "НОРМА";
       document.getElementById("statusDesc").textContent = "Параметры в пределах профиля";
     }
+
     hist.push(Number(d.vibr_mag||0));
     hist.shift();
     chart.update("none");
+
     const logs = d.logs||[];
     document.getElementById("logs").innerHTML = logs.length
       ? logs.map(l => `<div style="padding:8px 0;border-bottom:1px solid #1c2a38">${l.time} · ${l.message}<br><span style="font-size:12px">VIB ${l.vibration} · SOUND ${l.sound}</span></div>`).join("")
       : "Пока пусто";
   } catch(e) { document.getElementById("conn").textContent = "OFFLINE"; }
 }
-setInterval(update, 600); update();
+setInterval(update, 600);
+update();
 </script>
 </body>
 </html>""")
