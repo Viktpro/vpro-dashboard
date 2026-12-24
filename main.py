@@ -22,8 +22,8 @@ clf = None
 is_calibrated = False
 lock = threading.Lock()
 
-ANOMALY_TRIGGER = 2          # ~1.5–2 сек до тревоги
-NORMAL_HOLD = 6              # ~5 сек спокойствия до возврата в норму
+ANOMALY_TRIGGER = 2
+NORMAL_HOLD = 6
 VIBR_DEVIATION_LIMIT = 0.6
 SOUND_LIMIT = 90
 CALIBRATION_SAMPLES = 8
@@ -93,11 +93,9 @@ async def receive_data(request: Request):
                 telemetry_data["anomaly_streak"] = max(0, telemetry_data["anomaly_streak"] - 1)
                 telemetry_data["normal_streak"] += 1
 
-            # Вход в аномалию — быстро
             if not telemetry_data["is_anomaly"] and telemetry_data["anomaly_streak"] >= ANOMALY_TRIGGER:
                 telemetry_data["is_anomaly"] = True
 
-            # Выход из аномалии — только после ~5 сек спокойствия
             if telemetry_data["is_anomaly"] and telemetry_data["normal_streak"] >= NORMAL_HOLD:
                 telemetry_data["is_anomaly"] = False
                 telemetry_data["anomaly_streak"] = 0
@@ -223,13 +221,13 @@ function playShortBeep() {
   const gain = audioCtx.createGain();
   osc.type = "square";
   osc.frequency.setValueAtTime(880, now);
-  osc.frequency.setValueAtTime(660, now + 0.12);
-  gain.gain.setValueAtTime(0.18, now);
-  gain.gain.exponentialRampToValueAtTime(0.01, now + 0.35);
+  osc.frequency.setValueAtTime(660, now + 0.1);
+  gain.gain.setValueAtTime(0.16, now);
+  gain.gain.exponentialRampToValueAtTime(0.01, now + 0.28);
   osc.connect(gain);
   gain.connect(audioCtx.destination);
   osc.start(now);
-  osc.stop(now + 0.35);
+  osc.stop(now + 0.28);
 }
 
 function toggleSound() {
@@ -286,7 +284,7 @@ async function update() {
       : "Пока пусто";
   } catch(e) { document.getElementById("conn").textContent = "OFFLINE"; }
 }
-setInterval(update, 400);
+setInterval(update, 250);
 update();
 </script>
 </body>
