@@ -17,6 +17,7 @@ telemetry_data = {
     "is_anomaly": False, "level": "normal", "logs": [], "last_update": None,
     "anomaly_streak": 0, "normal_streak": 0,
     "baseline_vec": [0.0, 0.0, 9.8],
+    "baseline_vibr": 0.0,
     "baseline_sound": 0,
     "event_count": 0,
     "anomaly_start": None,
@@ -57,6 +58,7 @@ async def recalibrate():
             "normal_streak": 0,
             "logs": [],
             "baseline_vec": [0.0, 0.0, 9.8],
+            "baseline_vibr": 0.0,
             "baseline_sound": 0,
             "event_count": 0,
             "anomaly_start": None,
@@ -91,6 +93,7 @@ async def receive_data(request: Request):
                 clf.fit(X)
                 base = np.mean(calibration_buffer, axis=0)
                 telemetry_data["baseline_vec"] = base[:3].tolist()
+                telemetry_data["baseline_vibr"] = float(np.linalg.norm(base[:3]))
                 telemetry_data["baseline_sound"] = float(base[3])
                 is_calibrated = True
                 status_text = "СИСТЕМА В НОРМЕ"
@@ -200,7 +203,8 @@ async def receive_data(request: Request):
             "sound": sound, "temp": temp,
             "ai_status": status_text,
             "last_update": now_str,
-            "duration": duration
+            "duration": duration,
+            "thresholds": {"warn_vibr": WARN_VIBR, "crit_vibr": CRIT_VIBR}
         })
     return {"status": "ok"}
 
@@ -214,7 +218,6 @@ async def export_logs():
     with lock:
         summary = list(telemetry_data["logs"])
         detailed = list(detailed_log)
-
     output = io.StringIO()
     writer = csv.writer(output)
     writer.writerow(["=== СВОДКА ==="])
@@ -226,7 +229,6 @@ async def export_logs():
     writer.writerow(["Время", "Уровень", "Вибрация (g)", "Шум", "Температура", "X", "Y", "Z"])
     for item in detailed:
         writer.writerow([item.get("time",""), item.get("level",""), item.get("vibration",""), item.get("sound",""), item.get("temp",""), item.get("x",""), item.get("y",""), item.get("z","")])
-
     filename = f"VPRO_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     return Response(content=output.getvalue(), media_type="text/csv",
                     headers={"Content-Disposition": f"attachment; filename={filename}"})
@@ -252,10 +254,11 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
 .card{background:#101820;border:1px solid #1c2a38;border-radius:14px;padding:16px}
 .card .val{font-family:'JetBrains Mono',monospace;font-size:26px;font-weight:700;margin-top:4px}
+.card .sub{font-size:12px;color:#7d8fa3;margin-top:4px}
 .grid{display:grid;grid-template-columns:1.6fr 1fr;gap:14px}
 .panel{background:#101820;border:1px solid #1c2a38;border-radius:14px;padding:16px}
 .chart{height:230px}
-.info{font-size:13px;color:#7d8fa3;margin-bottom:12px;display:flex;gap:20px;flex-wrap:wrap}
+.info{font-size:13px;color:#7d8fa3;margin-bottom:12px;display:flex;gap:18px;flex-wrap:wrap}
 @media(max-width:900px){.metrics{grid-template-columns:1fr 1fr}.grid{grid-template-columns:1fr}}
 </style></head><body>
 <div class="shell">
@@ -272,6 +275,7 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
   <span id="trend">Тренд: —</span>
   <span id="duration">Длительность: —</span>
   <span id="events">Событий: 0</span>
+  <span id="link">Связь: —</span>
 </div>
 <div class="status">
   <div>
@@ -281,19 +285,20 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
   <div class="badge" id="badge">INIT</div>
 </div>
 <div class="metrics">
-  <div class="card">Вибрация<div class="val" id="vibr">0.00</div></div>
-  <div class="card">Шум<div class="val" id="sound">0</div></div>
+  <div class="card">Отклонение<div class="val" id="vibr">0.00</div><div class="sub" id="base">база —</div></div>
+  <div class="card">Шум<div class="val" id="sound">0</div><div class="sub">порог 90 / 200</div></div>
   <div class="card">Макс. вибр.<div class="val" id="maxv">0.00</div></div>
   <div class="card">Обновл.<div class="val" id="upd" style="font-size:20px">—</div></div>
 </div>
+<div class="info" id="thresholds">Пороги: отклонение > 0.8 g · критическое > 1.8 g</div>
 <div class="grid">
-  <div class="panel"><div style="margin-bottom:8px;font-weight:600">Отклонение</div><div class="chart"><canvas id="chart"></canvas></div></div>
+  <div class="panel"><div style="margin-bottom:8px;font-weight:600">Отклонение вибрации</div><div class="chart"><canvas id="chart"></canvas></div></div>
   <div class="panel"><div style="margin-bottom:8px;font-weight:600">События</div><div id="logs" style="color:#7d8fa3">Пока пусто</div></div>
 </div>
 </div>
 <script>
 const hist=Array(60).fill(0);
-let soundEnabled=false, wasAnomaly=false, audioCtx=null;
+let soundEnabled=false, wasAnomaly=false, audioCtx=null, lastPacket=null;
 const chart=new Chart(document.getElementById("chart"),{
   type:"line",
   data:{labels:Array(60).fill(""),datasets:[{data:hist,borderColor:"#00e5ff",backgroundColor:"rgba(0,229,255,0.08)",fill:true,borderWidth:2.5,pointRadius:0,tension:0.3}]},
@@ -302,9 +307,9 @@ const chart=new Chart(document.getElementById("chart"),{
 function playBeep(){
   if(!audioCtx||!soundEnabled)return;
   const n=audioCtx.currentTime,o=audioCtx.createOscillator(),g=audioCtx.createGain();
-  o.type="square";o.frequency.setValueAtTime(760,n);o.frequency.setValueAtTime(460,n+0.07);
-  g.gain.setValueAtTime(0.13,n);g.gain.exponentialRampToValueAtTime(0.01,n+0.18);
-  o.connect(g);g.connect(audioCtx.destination);o.start(n);o.stop(n+0.18);
+  o.type="square";o.frequency.setValueAtTime(740,n);o.frequency.setValueAtTime(440,n+0.07);
+  g.gain.setValueAtTime(0.12,n);g.gain.exponentialRampToValueAtTime(0.01,n+0.16);
+  o.connect(g);g.connect(audioCtx.destination);o.start(n);o.stop(n+0.16);
 }
 function toggleSound(){
   if(!audioCtx)audioCtx=new(window.AudioContext||window.webkitAudioContext)();
@@ -315,11 +320,19 @@ function toggleSound(){
 }
 function downloadReport(){window.location.href="/api/export";}
 async function recalibrate(){await fetch("/api/recalibrate",{method:"POST"});hist.fill(0);chart.update("none");wasAnomaly=false;}
+function updateLink(){
+  if(!lastPacket)return;
+  const sec=((Date.now()-lastPacket)/1000).toFixed(1);
+  const el=document.getElementById("link");
+  el.textContent=`Связь: ${sec} с`;
+  el.style.color=sec<1.5?"#00e676":sec<4?"#ffc107":"#ff5252";
+}
 async function update(){
   try{
     const d=await(await fetch("/api/current")).json();
     document.getElementById("conn").textContent="ONLINE";
     document.getElementById("vibr").textContent=Number(d.vibr_mag||0).toFixed(2);
+    document.getElementById("base").textContent=`база ${Number(d.baseline_vibr||0).toFixed(2)} g`;
     document.getElementById("sound").textContent=d.sound||0;
     document.getElementById("maxv").textContent=Number(d.max_vibr||0).toFixed(2);
     document.getElementById("upd").textContent=d.last_update||"—";
@@ -328,6 +341,7 @@ async function update(){
     document.getElementById("events").textContent="Событий: "+(d.event_count||0);
     const dur=d.duration||0;
     document.getElementById("duration").textContent=d.is_anomaly?`Длительность: ${dur} сек`:"Длительность: —";
+    if(d.last_update) lastPacket=Date.now();
     const badge=document.getElementById("badge");
     const level=d.level||"normal";
     const isAnom=!!d.is_anomaly;
@@ -342,7 +356,9 @@ async function update(){
     document.getElementById("logs").innerHTML=logs.length?logs.map(l=>`<div style="padding:6px 0;border-bottom:1px solid #1c2a38">${l.time} · ${l.message}</div>`).join(""):"Пока пусто";
   }catch(e){document.getElementById("conn").textContent="OFFLINE";}
 }
-setInterval(update,300);update();
+setInterval(update,300);
+setInterval(updateLink,200);
+update();
 </script></body></html>""")
 
 if __name__ == "__main__":
