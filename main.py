@@ -14,7 +14,7 @@ telemetry_data = {
     "vibr_mag": 0.0, "ai_status": "ОЖИДАНИЕ ПРИБОРА...",
     "is_anomaly": False, "logs": [], "last_update": None,
     "anomaly_streak": 0,
-    "baseline_vibr": 0.0,
+    "baseline_vec": [0.0, 0.0, 9.8],
     "baseline_sound": 0
 }
 calibration_buffer = []
@@ -22,10 +22,10 @@ clf = None
 is_calibrated = False
 lock = threading.Lock()
 
-ANOMALY_THRESHOLD = 5          # ~4 секунды непрерывного отклонения
-VIBR_LIMIT = 1.5               # отклонение вибрации от базы (g)
-SOUND_LIMIT = 180              # отклонение шума от базы
-CALIBRATION_SAMPLES = 15
+ANOMALY_THRESHOLD = 4
+VIBR_DEVIATION_LIMIT = 1.2
+SOUND_LIMIT = 150
+CALIBRATION_SAMPLES = 12
 
 @app.post("/api/recalibrate")
 async def recalibrate():
@@ -39,7 +39,7 @@ async def recalibrate():
             "is_anomaly": False,
             "anomaly_streak": 0,
             "logs": [],
-            "baseline_vibr": 0.0,
+            "baseline_vec": [0.0, 0.0, 9.8],
             "baseline_sound": 0
         })
     return {"status": "recalibrating"}
@@ -54,7 +54,6 @@ async def receive_data(request: Request):
     sound = int(payload.get("sound", 0))
     temp = int(payload.get("temp", 0))
 
-    vibr_mag = float(np.linalg.norm([x, y, z]))
     sample = [x, y, z, sound, temp]
 
     with lock:
@@ -65,24 +64,25 @@ async def receive_data(request: Request):
 
             if n >= CALIBRATION_SAMPLES:
                 X = np.array(calibration_buffer)
-                clf = IsolationForest(contamination=0.04, random_state=42, n_estimators=100)
+                clf = IsolationForest(contamination=0.05, random_state=42, n_estimators=80)
                 clf.fit(X)
 
                 base = np.mean(calibration_buffer, axis=0)
-                telemetry_data["baseline_vibr"] = float(np.linalg.norm(base[:3]))
+                telemetry_data["baseline_vec"] = base[:3].tolist()
                 telemetry_data["baseline_sound"] = float(base[3])
                 is_calibrated = True
                 status_text = "СИСТЕМА В НОРМЕ"
                 telemetry_data["anomaly_streak"] = 0
         else:
-            prediction = clf.predict([sample])[0]
-            vibr_diff = abs(vibr_mag - telemetry_data["baseline_vibr"])
+            base_vec = np.array(telemetry_data["baseline_vec"])
+            current_vec = np.array([x, y, z])
+            vibr_deviation = float(np.linalg.norm(current_vec - base_vec))
             sound_diff = abs(sound - telemetry_data["baseline_sound"])
 
-            # Отклонение, если модель или вибрация или шум вышли за порог
+            prediction = clf.predict([sample])[0]
             is_point_anomaly = (
                 prediction == -1 or
-                vibr_diff > VIBR_LIMIT or
+                vibr_deviation > VIBR_DEVIATION_LIMIT or
                 sound_diff > SOUND_LIMIT
             )
 
@@ -97,32 +97,29 @@ async def receive_data(request: Request):
                 status_text = "ОБНАРУЖЕНО ОТКЛОНЕНИЕ"
                 now_str = datetime.now().strftime("%H:%M:%S")
                 if not telemetry_data["logs"] or telemetry_data["logs"][0]["time"] != now_str:
-                    reason = []
-                    if vibr_diff > VIBR_LIMIT:
-                        reason.append("вибрация")
+                    reasons = []
+                    if vibr_deviation > VIBR_DEVIATION_LIMIT:
+                        reasons.append("вибрация")
                     if sound_diff > SOUND_LIMIT:
-                        reason.append("шум")
-                    msg = "Отклонение: " + " + ".join(reason) if reason else "Отклонение"
+                        reasons.append("шум")
+                    msg = "Отклонение: " + " + ".join(reasons) if reasons else "Отклонение"
                     telemetry_data["logs"].insert(0, {
                         "time": now_str,
                         "message": msg,
-                        "vibration": round(vibr_mag, 2),
+                        "vibration": round(vibr_deviation, 2),
                         "sound": sound,
                         "temp": temp
                     })
-                    telemetry_data["logs"] = telemetry_data["logs"][:30]
+                    telemetry_data["logs"] = telemetry_data["logs"][:25]
             else:
                 status_text = "СИСТЕМА В НОРМЕ"
 
-            telemetry_data["vibr_mag"] = round(vibr_mag, 2)
+            telemetry_data["vibr_mag"] = round(vibr_deviation, 2)
             telemetry_data["is_anomaly"] = is_anom
 
         telemetry_data.update({
-            "x": round(x, 2),
-            "y": round(y, 2),
-            "z": round(z, 2),
-            "sound": sound,
-            "temp": temp,
+            "x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
+            "sound": sound, "temp": temp,
             "ai_status": status_text,
             "last_update": datetime.now().strftime("%H:%M:%S")
         })
@@ -173,7 +170,6 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
       <button onclick="recalibrate()">Перекалибровать</button>
     </div>
   </header>
-
   <div class="status">
     <div>
       <div class="status-title" id="statusTitle">Ожидание данных</div>
@@ -181,17 +177,15 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
     </div>
     <div class="badge" id="badge">INIT</div>
   </div>
-
   <div class="metrics">
-    <div class="card">Вибрация<div class="val" id="vibr">0.00</div></div>
+    <div class="card">Отклонение вибрации<div class="val" id="vibr">0.00</div></div>
     <div class="card">Шум<div class="val" id="sound">0</div></div>
     <div class="card">Температура<div class="val" id="temp">0</div></div>
     <div class="card">Обновление<div class="val" id="upd" style="font-size:22px">—</div></div>
   </div>
-
   <div class="grid">
     <div class="panel">
-      <div style="margin-bottom:10px;font-weight:600">Вибрация</div>
+      <div style="margin-bottom:10px;font-weight:600">Отклонение вибрации</div>
       <div class="chart"><canvas id="chart"></canvas></div>
     </div>
     <div class="panel">
@@ -200,7 +194,6 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
     </div>
   </div>
 </div>
-
 <script>
 const hist = Array(60).fill(0);
 const chart = new Chart(document.getElementById("chart"), {
@@ -208,12 +201,7 @@ const chart = new Chart(document.getElementById("chart"), {
   data: { labels: Array(60).fill(""), datasets: [{ data: hist, borderColor: "#00e5ff", backgroundColor: "rgba(0,229,255,0.08)", fill: true, borderWidth: 2.5, pointRadius: 0, tension: 0.3 }] },
   options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } }, scales: { x: { display: false }, y: { grid: { color: "#1c2a38" }, ticks: { color: "#7d8fa3" } } } }
 });
-
-async function recalibrate() {
-  await fetch("/api/recalibrate", { method: "POST" });
-  hist.fill(0); chart.update("none");
-}
-
+async function recalibrate() { await fetch("/api/recalibrate", { method: "POST" }); hist.fill(0); chart.update("none"); }
 async function update() {
   try {
     const d = await (await fetch("/api/current")).json();
@@ -223,7 +211,6 @@ async function update() {
     document.getElementById("temp").textContent = d.temp||0;
     document.getElementById("upd").textContent = d.last_update||"—";
     document.getElementById("statusTitle").textContent = d.ai_status||"";
-
     const badge = document.getElementById("badge");
     if (d.is_anomaly) {
       badge.className = "badge danger";
@@ -238,21 +225,16 @@ async function update() {
       badge.textContent = "НОРМА";
       document.getElementById("statusDesc").textContent = "Параметры в пределах профиля";
     }
-
     hist.push(Number(d.vibr_mag||0));
     hist.shift();
     chart.update("none");
-
     const logs = d.logs||[];
     document.getElementById("logs").innerHTML = logs.length
       ? logs.map(l => `<div style="padding:8px 0;border-bottom:1px solid #1c2a38">${l.time} · ${l.message}<br><span style="font-size:12px">VIB ${l.vibration} · SOUND ${l.sound}</span></div>`).join("")
       : "Пока пусто";
-  } catch(e) {
-    document.getElementById("conn").textContent = "OFFLINE";
-  }
+  } catch(e) { document.getElementById("conn").textContent = "OFFLINE"; }
 }
-setInterval(update, 600);
-update();
+setInterval(update, 600); update();
 </script>
 </body>
 </html>""")
