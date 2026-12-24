@@ -17,7 +17,8 @@ telemetry_data = {
     "is_anomaly": False, "logs": [], "last_update": None,
     "anomaly_streak": 0, "normal_streak": 0,
     "baseline_vec": [0.0, 0.0, 9.8],
-    "baseline_sound": 0
+    "baseline_sound": 0,
+    "event_count": 0
 }
 calibration_buffer = []
 clf = None
@@ -27,7 +28,7 @@ lock = threading.Lock()
 ANOMALY_TRIGGER = 2
 NORMAL_HOLD = 6
 VIBR_DEVIATION_LIMIT = 0.6
-SOUND_LIMIT = 90
+SOUND_LIMIT = 100
 CALIBRATION_SAMPLES = 8
 
 @app.post("/api/recalibrate")
@@ -44,9 +45,27 @@ async def recalibrate():
             "normal_streak": 0,
             "logs": [],
             "baseline_vec": [0.0, 0.0, 9.8],
-            "baseline_sound": 0
+            "baseline_sound": 0,
+            "event_count": 0
         })
     return {"status": "recalibrating"}
+
+@app.post("/api/demo")
+async def demo_alarm():
+    with lock:
+        telemetry_data["is_anomaly"] = True
+        telemetry_data["ai_status"] = "ДЕМО: ОТКЛОНЕНИЕ"
+        now_str = datetime.now().strftime("%H:%M:%S")
+        telemetry_data["logs"].insert(0, {
+            "time": now_str,
+            "message": "Демонстрационная тревога",
+            "vibration": telemetry_data.get("vibr_mag", 0),
+            "sound": telemetry_data.get("sound", 0),
+            "temp": telemetry_data.get("temp", 0)
+        })
+        telemetry_data["logs"] = telemetry_data["logs"][:50]
+        telemetry_data["event_count"] = telemetry_data.get("event_count", 0) + 1
+    return {"status": "demo"}
 
 @app.post("/api/data")
 async def receive_data(request: Request):
@@ -95,8 +114,11 @@ async def receive_data(request: Request):
                 telemetry_data["anomaly_streak"] = max(0, telemetry_data["anomaly_streak"] - 1)
                 telemetry_data["normal_streak"] += 1
 
-            if not telemetry_data["is_anomaly"] and telemetry_data["anomaly_streak"] >= ANOMALY_TRIGGER:
+            was_anomaly = telemetry_data["is_anomaly"]
+
+            if not was_anomaly and telemetry_data["anomaly_streak"] >= ANOMALY_TRIGGER:
                 telemetry_data["is_anomaly"] = True
+                telemetry_data["event_count"] = telemetry_data.get("event_count", 0) + 1
 
             if telemetry_data["is_anomaly"] and telemetry_data["normal_streak"] >= NORMAL_HOLD:
                 telemetry_data["is_anomaly"] = False
@@ -131,7 +153,11 @@ async def receive_data(request: Request):
             "x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
             "sound": sound, "temp": temp,
             "ai_status": status_text,
-            "last_update": datetime.now().strftime("%H:%M:%S")
+            "last_update": datetime.now().strftime("%H:%M:%S"),
+            "thresholds": {
+                "vibr": VIBR_DEVIATION_LIMIT,
+                "sound": SOUND_LIMIT
+            }
         })
     return {"status": "ok"}
 
@@ -179,7 +205,7 @@ body { margin:0; background:#070b10; color:#e8f0f7; font-family:Outfit,system-ui
 .shell { max-width:1400px; margin:0 auto; padding:24px; }
 header { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; flex-wrap:wrap; gap:10px; }
 h1 { margin:0; font-size:24px; font-weight:800; }
-button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10px 16px; border-radius:10px; cursor:pointer; font-weight:600; }
+button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10px 16px; border-radius:10px; cursor:pointer; font-weight:600; margin-left:6px; }
 .status { background:#0f1a24; border:1px solid #1c2a38; border-radius:16px; padding:24px 28px; display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; }
 .status-title { font-size:26px; font-weight:800; }
 .badge { padding:12px 18px; border-radius:12px; background:#0a1218; border:1px solid #2a3a48; font-weight:700; }
@@ -188,9 +214,11 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
 .metrics { display:grid; grid-template-columns:repeat(4,1fr); gap:14px; margin-bottom:18px; }
 .card { background:#101820; border:1px solid #1c2a38; border-radius:14px; padding:18px; }
 .card .val { font-family:'JetBrains Mono',monospace; font-size:32px; font-weight:700; margin-top:6px; }
+.card .sub { font-size:12px; color:#7d8fa3; margin-top:4px; }
 .grid { display:grid; grid-template-columns:1.6fr 1fr; gap:16px; }
 .panel { background:#101820; border:1px solid #1c2a38; border-radius:14px; padding:18px; }
 .chart { height:240px; }
+.info-row { display:flex; gap:16px; margin-bottom:16px; font-size:13px; color:#7d8fa3; flex-wrap:wrap; }
 @media (max-width:900px) { .metrics { grid-template-columns:1fr 1fr; } .grid { grid-template-columns:1fr; } }
 </style>
 </head>
@@ -202,9 +230,17 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
       <span id="conn" style="margin-right:14px;color:#7d8fa3">—</span>
       <button onclick="recalibrate()">Перекалибровать</button>
       <button onclick="toggleSound()" id="soundBtn">Звук: ВЫКЛ</button>
+      <button onclick="demoAlarm()">Демо-тревога</button>
       <button onclick="downloadReport()">Скачать отчёт</button>
     </div>
   </header>
+
+  <div class="info-row">
+    <span id="lastPacket">Последний пакет: —</span>
+    <span id="thresholds">Пороги: вибрация > 0.6 g · шум > 100</span>
+    <span id="eventCount">Событий за сессию: 0</span>
+  </div>
+
   <div class="status">
     <div>
       <div class="status-title" id="statusTitle">Ожидание данных</div>
@@ -212,12 +248,14 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
     </div>
     <div class="badge" id="badge">INIT</div>
   </div>
+
   <div class="metrics">
-    <div class="card">Отклонение вибрации<div class="val" id="vibr">0.00</div></div>
-    <div class="card">Шум<div class="val" id="sound">0</div></div>
+    <div class="card">Отклонение вибрации<div class="val" id="vibr">0.00</div><div class="sub">порог 0.6 g</div></div>
+    <div class="card">Шум<div class="val" id="sound">0</div><div class="sub">порог 100</div></div>
     <div class="card">Температура<div class="val" id="temp">0</div></div>
     <div class="card">Обновление<div class="val" id="upd" style="font-size:22px">—</div></div>
   </div>
+
   <div class="grid">
     <div class="panel">
       <div style="margin-bottom:10px;font-weight:600">Отклонение вибрации</div>
@@ -234,6 +272,7 @@ const hist = Array(60).fill(0);
 let soundEnabled = false;
 let wasAnomaly = false;
 let audioCtx = null;
+let lastUpdateTime = null;
 
 const chart = new Chart(document.getElementById("chart"), {
   type: "line",
@@ -269,10 +308,21 @@ function downloadReport() {
   window.location.href = "/api/export";
 }
 
+async function demoAlarm() {
+  await fetch("/api/demo", { method: "POST" });
+  if (soundEnabled) playShortBeep();
+}
+
 async function recalibrate() {
   await fetch("/api/recalibrate", { method: "POST" });
   hist.fill(0); chart.update("none");
   wasAnomaly = false;
+}
+
+function updatePacketAge() {
+  if (!lastUpdateTime) return;
+  const sec = ((Date.now() - lastUpdateTime) / 1000).toFixed(1);
+  document.getElementById("lastPacket").textContent = `Последний пакет: ${sec} с назад`;
 }
 
 async function update() {
@@ -284,6 +334,9 @@ async function update() {
     document.getElementById("temp").textContent = d.temp||0;
     document.getElementById("upd").textContent = d.last_update||"—";
     document.getElementById("statusTitle").textContent = d.ai_status||"";
+    document.getElementById("eventCount").textContent = `Событий за сессию: ${d.event_count||0}`;
+
+    if (d.last_update) lastUpdateTime = Date.now();
 
     const badge = document.getElementById("badge");
     const isAnom = !!d.is_anomaly;
@@ -316,6 +369,7 @@ async function update() {
   } catch(e) { document.getElementById("conn").textContent = "OFFLINE"; }
 }
 setInterval(update, 250);
+setInterval(updatePacketAge, 200);
 update();
 </script>
 </body>
