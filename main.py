@@ -53,7 +53,6 @@ async def receive_data(request: Request):
     z = float(payload.get("z", 0))
     sound = int(payload.get("sound", 0))
     temp = int(payload.get("temp", 0))
-
     sample = [x, y, z, sound, temp]
 
     with lock:
@@ -61,12 +60,10 @@ async def receive_data(request: Request):
             calibration_buffer.append(sample)
             n = len(calibration_buffer)
             status_text = f"КАЛИБРОВКА ({n}/{CALIBRATION_SAMPLES})"
-
             if n >= CALIBRATION_SAMPLES:
                 X = np.array(calibration_buffer)
                 clf = IsolationForest(contamination=0.05, random_state=42, n_estimators=80)
                 clf.fit(X)
-
                 base = np.mean(calibration_buffer, axis=0)
                 telemetry_data["baseline_vec"] = base[:3].tolist()
                 telemetry_data["baseline_sound"] = float(base[3])
@@ -78,13 +75,8 @@ async def receive_data(request: Request):
             current_vec = np.array([x, y, z])
             vibr_deviation = float(np.linalg.norm(current_vec - base_vec))
             sound_diff = abs(sound - telemetry_data["baseline_sound"])
-
             prediction = clf.predict([sample])[0]
-            is_point_anomaly = (
-                prediction == -1 or
-                vibr_deviation > VIBR_DEVIATION_LIMIT or
-                sound_diff > SOUND_LIMIT
-            )
+            is_point_anomaly = (prediction == -1 or vibr_deviation > VIBR_DEVIATION_LIMIT or sound_diff > SOUND_LIMIT)
 
             if is_point_anomaly:
                 telemetry_data["anomaly_streak"] += 1
@@ -98,17 +90,12 @@ async def receive_data(request: Request):
                 now_str = datetime.now().strftime("%H:%M:%S")
                 if not telemetry_data["logs"] or telemetry_data["logs"][0]["time"] != now_str:
                     reasons = []
-                    if vibr_deviation > VIBR_DEVIATION_LIMIT:
-                        reasons.append("вибрация")
-                    if sound_diff > SOUND_LIMIT:
-                        reasons.append("шум")
+                    if vibr_deviation > VIBR_DEVIATION_LIMIT: reasons.append("вибрация")
+                    if sound_diff > SOUND_LIMIT: reasons.append("шум")
                     msg = "Отклонение: " + " + ".join(reasons) if reasons else "Отклонение"
                     telemetry_data["logs"].insert(0, {
-                        "time": now_str,
-                        "message": msg,
-                        "vibration": round(vibr_deviation, 2),
-                        "sound": sound,
-                        "temp": temp
+                        "time": now_str, "message": msg,
+                        "vibration": round(vibr_deviation, 2), "sound": sound, "temp": temp
                     })
                     telemetry_data["logs"] = telemetry_data["logs"][:25]
             else:
@@ -123,7 +110,6 @@ async def receive_data(request: Request):
             "ai_status": status_text,
             "last_update": datetime.now().strftime("%H:%M:%S")
         })
-
     return {"status": "ok"}
 
 @app.get("/api/current")
@@ -144,7 +130,7 @@ async def index():
 <style>
 body { margin:0; background:#070b10; color:#e8f0f7; font-family:Outfit,system-ui,sans-serif; }
 .shell { max-width:1400px; margin:0 auto; padding:24px; }
-header { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; }
+header { display:flex; justify-content:space-between; align-items:center; margin-bottom:20px; flex-wrap:wrap; gap:10px; }
 h1 { margin:0; font-size:24px; font-weight:800; }
 button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10px 16px; border-radius:10px; cursor:pointer; font-weight:600; }
 .status { background:#0f1a24; border:1px solid #1c2a38; border-radius:16px; padding:24px 28px; display:flex; justify-content:space-between; align-items:center; margin-bottom:18px; }
@@ -168,13 +154,13 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
     <div>
       <span id="conn" style="margin-right:14px;color:#7d8fa3">—</span>
       <button onclick="recalibrate()">Перекалибровать</button>
-      <button onclick="toggleSound()" id="soundBtn">Звук: ВКЛ</button>
+      <button onclick="unlockAndTest()" id="soundBtn">Включить звук</button>
     </div>
   </header>
   <div class="status">
     <div>
       <div class="status-title" id="statusTitle">Ожидание данных</div>
-      <div style="color:#7d8fa3;margin-top:6px" id="statusDesc">Положи плату неподвижно и откалибруй</div>
+      <div style="color:#7d8fa3;margin-top:6px" id="statusDesc">Нажми «Включить звук», затем откалибруй</div>
     </div>
     <div class="badge" id="badge">INIT</div>
   </div>
@@ -197,7 +183,7 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
 </div>
 <script>
 const hist = Array(60).fill(0);
-let soundEnabled = true;
+let soundEnabled = false;
 let wasAnomaly = false;
 let audioCtx = null;
 
@@ -207,19 +193,14 @@ const chart = new Chart(document.getElementById("chart"), {
   options: { responsive: true, maintainAspectRatio: false, animation: false, plugins: { legend: { display: false } }, scales: { x: { display: false }, y: { grid: { color: "#1c2a38" }, ticks: { color: "#7d8fa3" } } } }
 });
 
-function initAudio() {
-  if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
-}
-
-function playAlarm() {
-  if (!soundEnabled) return;
-  initAudio();
+function playBeep() {
+  if (!audioCtx) return;
   const osc = audioCtx.createOscillator();
   const gain = audioCtx.createGain();
   osc.type = "square";
   osc.frequency.setValueAtTime(880, audioCtx.currentTime);
-  osc.frequency.setValueAtTime(660, audioCtx.currentTime + 0.15);
-  gain.gain.setValueAtTime(0.15, audioCtx.currentTime);
+  osc.frequency.exponentialRampToValueAtTime(440, audioCtx.currentTime + 0.25);
+  gain.gain.setValueAtTime(0.2, audioCtx.currentTime);
   gain.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + 0.4);
   osc.connect(gain);
   gain.connect(audioCtx.destination);
@@ -227,9 +208,14 @@ function playAlarm() {
   osc.stop(audioCtx.currentTime + 0.4);
 }
 
-function toggleSound() {
-  soundEnabled = !soundEnabled;
-  document.getElementById("soundBtn").textContent = soundEnabled ? "Звук: ВКЛ" : "Звук: ВЫКЛ";
+function unlockAndTest() {
+  if (!audioCtx) {
+    audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+  }
+  if (audioCtx.state === "suspended") audioCtx.resume();
+  soundEnabled = true;
+  document.getElementById("soundBtn").textContent = "Звук включён";
+  playBeep();
 }
 
 async function recalibrate() {
@@ -251,8 +237,8 @@ async function update() {
     const badge = document.getElementById("badge");
     const isAnom = !!d.is_anomaly;
 
-    if (isAnom && !wasAnomaly) {
-      playAlarm();
+    if (isAnom && !wasAnomaly && soundEnabled) {
+      playBeep();
     }
     wasAnomaly = isAnom;
 
