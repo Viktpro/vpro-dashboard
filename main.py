@@ -14,62 +14,56 @@ app = FastAPI(title="V-PRO")
 telemetry_data = {
     "x": 0.0, "y": 0.0, "z": 9.8, "sound": 0, "temp": 0,
     "vibr_mag": 0.0, "ai_status": "ОЖИДАНИЕ ПРИБОРА...",
-    "is_anomaly": False, "logs": [], "last_update": None,
+    "is_anomaly": False, "level": "normal", "logs": [], "last_update": None,
     "anomaly_streak": 0, "normal_streak": 0,
     "baseline_vec": [0.0, 0.0, 9.8],
     "baseline_sound": 0,
-    "event_count": 0
+    "event_count": 0,
+    "anomaly_start": None,
+    "max_vibr": 0.0,
+    "max_sound": 0
 }
+detailed_log = []
 calibration_buffer = []
 clf = None
 is_calibrated = False
 lock = threading.Lock()
 
+LIGHT_VIBR = 0.7
+STRONG_VIBR = 1.6
+LIGHT_SOUND = 80
+STRONG_SOUND = 180
 ANOMALY_TRIGGER = 3
-NORMAL_HOLD = 8
-VIBR_DEVIATION_LIMIT = 1.1
-SOUND_LIMIT = 140
+NORMAL_HOLD = 7
 CALIBRATION_SAMPLES = 10
 
 @app.post("/api/recalibrate")
 async def recalibrate():
-    global calibration_buffer, clf, is_calibrated
+    global calibration_buffer, clf, is_calibrated, detailed_log
     with lock:
         calibration_buffer.clear()
+        detailed_log.clear()
         clf = None
         is_calibrated = False
         telemetry_data.update({
             "ai_status": "ОЖИДАНИЕ КАЛИБРОВКИ",
             "is_anomaly": False,
+            "level": "normal",
             "anomaly_streak": 0,
             "normal_streak": 0,
             "logs": [],
             "baseline_vec": [0.0, 0.0, 9.8],
             "baseline_sound": 0,
-            "event_count": 0
+            "event_count": 0,
+            "anomaly_start": None,
+            "max_vibr": 0.0,
+            "max_sound": 0
         })
     return {"status": "recalibrating"}
 
-@app.post("/api/demo")
-async def demo_alarm():
-    with lock:
-        telemetry_data["is_anomaly"] = True
-        telemetry_data["ai_status"] = "ДЕМО: ОТКЛОНЕНИЕ"
-        now_str = datetime.now().strftime("%H:%M:%S")
-        telemetry_data["logs"].insert(0, {
-            "time": now_str,
-            "message": "Демонстрационная тревога",
-            "vibration": telemetry_data.get("vibr_mag", 0),
-            "sound": telemetry_data.get("sound", 0),
-            "temp": telemetry_data.get("temp", 0)
-        })
-        telemetry_data["logs"] = telemetry_data["logs"][:40]
-        telemetry_data["event_count"] = telemetry_data.get("event_count", 0) + 1
-    return {"status": "demo"}
-
 @app.post("/api/data")
 async def receive_data(request: Request):
-    global telemetry_data, calibration_buffer, clf, is_calibrated
+    global telemetry_data, calibration_buffer, clf, is_calibrated, detailed_log
     payload = await request.json()
     x = float(payload.get("x", 0))
     y = float(payload.get("y", 0))
@@ -77,6 +71,7 @@ async def receive_data(request: Request):
     sound = int(payload.get("sound", 0))
     temp = int(payload.get("temp", 0))
     sample = [x, y, z, sound, temp]
+    now_str = datetime.now().strftime("%H:%M:%S")
 
     with lock:
         if not is_calibrated:
@@ -85,7 +80,7 @@ async def receive_data(request: Request):
             status_text = f"КАЛИБРОВКА ({n}/{CALIBRATION_SAMPLES})"
             if n >= CALIBRATION_SAMPLES:
                 X = np.array(calibration_buffer)
-                clf = IsolationForest(contamination=0.03, random_state=42, n_estimators=60)
+                clf = IsolationForest(contamination=0.03, random_state=42, n_estimators=50)
                 clf.fit(X)
                 base = np.mean(calibration_buffer, axis=0)
                 telemetry_data["baseline_vec"] = base[:3].tolist()
@@ -100,44 +95,74 @@ async def receive_data(request: Request):
             vibr_deviation = float(np.linalg.norm(current_vec - base_vec))
             sound_diff = abs(sound - telemetry_data["baseline_sound"])
 
-            is_point_anomaly = (
-                vibr_deviation > VIBR_DEVIATION_LIMIT or
-                sound_diff > SOUND_LIMIT
-            )
+            telemetry_data["max_vibr"] = max(telemetry_data["max_vibr"], vibr_deviation)
+            telemetry_data["max_sound"] = max(telemetry_data["max_sound"], sound)
 
-            if is_point_anomaly:
+            if vibr_deviation > STRONG_VIBR or sound_diff > STRONG_SOUND:
+                point_level = "strong"
+            elif vibr_deviation > LIGHT_VIBR or sound_diff > LIGHT_SOUND:
+                point_level = "light"
+            else:
+                point_level = "normal"
+
+            if point_level != "normal":
                 telemetry_data["anomaly_streak"] += 1
                 telemetry_data["normal_streak"] = 0
             else:
                 telemetry_data["anomaly_streak"] = 0
                 telemetry_data["normal_streak"] += 1
 
-            was = telemetry_data["is_anomaly"]
-            if not was and telemetry_data["anomaly_streak"] >= ANOMALY_TRIGGER:
+            was_anomaly = telemetry_data["is_anomaly"]
+
+            if not was_anomaly and telemetry_data["anomaly_streak"] >= ANOMALY_TRIGGER:
                 telemetry_data["is_anomaly"] = True
+                telemetry_data["anomaly_start"] = now_str
                 telemetry_data["event_count"] = telemetry_data.get("event_count", 0) + 1
+                level_name = "Сильное" if point_level == "strong" else "Лёгкое"
+                telemetry_data["logs"].insert(0, {
+                    "time": now_str,
+                    "message": f"Начало отклонения ({level_name})",
+                    "vibration": round(vibr_deviation, 2),
+                    "sound": sound,
+                    "temp": temp
+                })
+                telemetry_data["logs"] = telemetry_data["logs"][:30]
 
-            if was and telemetry_data["normal_streak"] >= NORMAL_HOLD:
+            if was_anomaly and telemetry_data["normal_streak"] >= NORMAL_HOLD:
+                start_time = telemetry_data.get("anomaly_start") or "—"
+                telemetry_data["logs"].insert(0, {
+                    "time": now_str,
+                    "message": f"Отклонение завершено ({start_time} — {now_str})",
+                    "vibration": round(vibr_deviation, 2),
+                    "sound": sound,
+                    "temp": temp
+                })
+                telemetry_data["logs"] = telemetry_data["logs"][:30]
                 telemetry_data["is_anomaly"] = False
+                telemetry_data["anomaly_start"] = None
 
-            is_anom = telemetry_data["is_anomaly"]
-            status_text = "ОБНАРУЖЕНО ОТКЛОНЕНИЕ" if is_anom else "СИСТЕМА В НОРМЕ"
-
-            if is_anom:
-                now_str = datetime.now().strftime("%H:%M:%S")
-                if not telemetry_data["logs"] or telemetry_data["logs"][0]["time"] != now_str:
-                    reasons = []
-                    if vibr_deviation > VIBR_DEVIATION_LIMIT:
-                        reasons.append("вибрация")
-                    if sound_diff > SOUND_LIMIT:
-                        reasons.append("шум")
-                    msg = "Отклонение: " + " + ".join(reasons) if reasons else "Отклонение"
-                    telemetry_data["logs"].insert(0, {
-                        "time": now_str, "message": msg,
-                        "vibration": round(vibr_deviation, 2),
-                        "sound": sound, "temp": temp
-                    })
-                    telemetry_data["logs"] = telemetry_data["logs"][:40]
+            if telemetry_data["is_anomaly"]:
+                if point_level == "strong":
+                    telemetry_data["level"] = "strong"
+                    status_text = "СИЛЬНОЕ ОТКЛОНЕНИЕ"
+                else:
+                    telemetry_data["level"] = "light"
+                    status_text = "ЛЁГКОЕ ОТКЛОНЕНИЕ"
+                detailed_log.append({
+                    "time": now_str,
+                    "level": telemetry_data["level"],
+                    "vibration": round(vibr_deviation, 2),
+                    "sound": sound,
+                    "temp": temp,
+                    "x": round(x, 2),
+                    "y": round(y, 2),
+                    "z": round(z, 2)
+                })
+                if len(detailed_log) > 2000:
+                    detailed_log = detailed_log[-2000:]
+            else:
+                telemetry_data["level"] = "normal"
+                status_text = "СИСТЕМА В НОРМЕ"
 
             telemetry_data["vibr_mag"] = round(vibr_deviation, 2)
 
@@ -145,7 +170,7 @@ async def receive_data(request: Request):
             "x": round(x, 2), "y": round(y, 2), "z": round(z, 2),
             "sound": sound, "temp": temp,
             "ai_status": status_text,
-            "last_update": datetime.now().strftime("%H:%M:%S")
+            "last_update": now_str
         })
     return {"status": "ok"}
 
@@ -157,15 +182,44 @@ async def get_current():
 @app.get("/api/export")
 async def export_logs():
     with lock:
-        logs = list(telemetry_data["logs"])
+        summary = list(telemetry_data["logs"])
+        detailed = list(detailed_log)
+
     output = io.StringIO()
     writer = csv.writer(output)
+
+    writer.writerow(["=== СВОДКА СОБЫТИЙ ==="])
     writer.writerow(["Время", "Событие", "Вибрация (g)", "Шум", "Температура"])
-    for item in reversed(logs):
-        writer.writerow([item.get("time",""), item.get("message",""), item.get("vibration",""), item.get("sound",""), item.get("temp","")])
+    for item in reversed(summary):
+        writer.writerow([
+            item.get("time", ""),
+            item.get("message", ""),
+            item.get("vibration", ""),
+            item.get("sound", ""),
+            item.get("temp", "")
+        ])
+
+    writer.writerow([])
+    writer.writerow(["=== ПОСЕКУНДНЫЕ ДАННЫЕ ОТКЛОНЕНИЙ ==="])
+    writer.writerow(["Время", "Уровень", "Вибрация (g)", "Шум", "Температура", "X", "Y", "Z"])
+    for item in detailed:
+        writer.writerow([
+            item.get("time", ""),
+            item.get("level", ""),
+            item.get("vibration", ""),
+            item.get("sound", ""),
+            item.get("temp", ""),
+            item.get("x", ""),
+            item.get("y", ""),
+            item.get("z", "")
+        ])
+
     filename = f"VPRO_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
-    return Response(content=output.getvalue(), media_type="text/csv",
-                    headers={"Content-Disposition": f"attachment; filename={filename}"})
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
@@ -184,10 +238,10 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
 .status{background:#0f1a24;border:1px solid #1c2a38;border-radius:16px;padding:22px 26px;display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}
 .status-title{font-size:24px;font-weight:800}
 .badge{padding:10px 16px;border-radius:12px;background:#0a1218;border:1px solid #2a3a48;font-weight:700}
-.badge.ok{color:#00e676}.badge.danger{color:#ff5252}
+.badge.ok{color:#00e676}.badge.warn{color:#ffc107}.badge.danger{color:#ff5252}
 .metrics{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:16px}
 .card{background:#101820;border:1px solid #1c2a38;border-radius:14px;padding:16px}
-.card .val{font-family:'JetBrains Mono',monospace;font-size:30px;font-weight:700;margin-top:4px}
+.card .val{font-family:'JetBrains Mono',monospace;font-size:28px;font-weight:700;margin-top:4px}
 .grid{display:grid;grid-template-columns:1.6fr 1fr;gap:14px}
 .panel{background:#101820;border:1px solid #1c2a38;border-radius:14px;padding:16px}
 .chart{height:230px}
@@ -201,20 +255,21 @@ button{background:#152530;color:#e8f0f7;border:1px solid #2a4555;padding:10px 14
     <span id="conn" style="margin-right:12px;color:#7d8fa3">—</span>
     <button onclick="recalibrate()">Перекалибровать</button>
     <button onclick="toggleSound()" id="soundBtn">Звук: ВЫКЛ</button>
-    <button onclick="demoAlarm()">Демо</button>
     <button onclick="downloadReport()">Отчёт</button>
   </div>
 </header>
-<div class="info" id="info">Пороги: вибрация > 1.1 g · шум > 140 · Событий: 0</div>
+<div class="info" id="info">Пороги: лёгкое > 0.7 g · сильное > 1.6 g · Событий: 0</div>
 <div class="status">
-  <div><div class="status-title" id="statusTitle">Ожидание данных</div>
-  <div style="color:#7d8fa3;margin-top:4px" id="statusDesc">Положи плату и откалибруй</div></div>
+  <div>
+    <div class="status-title" id="statusTitle">Ожидание данных</div>
+    <div style="color:#7d8fa3;margin-top:4px" id="statusDesc">Положи плату и откалибруй</div>
+  </div>
   <div class="badge" id="badge">INIT</div>
 </div>
 <div class="metrics">
   <div class="card">Вибрация<div class="val" id="vibr">0.00</div></div>
   <div class="card">Шум<div class="val" id="sound">0</div></div>
-  <div class="card">Темп.<div class="val" id="temp">0</div></div>
+  <div class="card">Макс. вибр.<div class="val" id="maxv">0.00</div></div>
   <div class="card">Обновл.<div class="val" id="upd" style="font-size:20px">—</div></div>
 </div>
 <div class="grid">
@@ -233,9 +288,9 @@ const chart=new Chart(document.getElementById("chart"),{
 function playBeep(){
   if(!audioCtx||!soundEnabled)return;
   const n=audioCtx.currentTime,o=audioCtx.createOscillator(),g=audioCtx.createGain();
-  o.type="square";o.frequency.setValueAtTime(800,n);o.frequency.setValueAtTime(500,n+0.08);
-  g.gain.setValueAtTime(0.15,n);g.gain.exponentialRampToValueAtTime(0.01,n+0.22);
-  o.connect(g);g.connect(audioCtx.destination);o.start(n);o.stop(n+0.22);
+  o.type="square";o.frequency.setValueAtTime(780,n);o.frequency.setValueAtTime(480,n+0.08);
+  g.gain.setValueAtTime(0.14,n);g.gain.exponentialRampToValueAtTime(0.01,n+0.2);
+  o.connect(g);g.connect(audioCtx.destination);o.start(n);o.stop(n+0.2);
 }
 function toggleSound(){
   if(!audioCtx)audioCtx=new(window.AudioContext||window.webkitAudioContext)();
@@ -245,7 +300,6 @@ function toggleSound(){
   if(soundEnabled)playBeep();
 }
 function downloadReport(){window.location.href="/api/export";}
-async function demoAlarm(){await fetch("/api/demo",{method:"POST"});if(soundEnabled)playBeep();}
 async function recalibrate(){await fetch("/api/recalibrate",{method:"POST"});hist.fill(0);chart.update("none");wasAnomaly=false;}
 async function update(){
   try{
@@ -253,20 +307,22 @@ async function update(){
     document.getElementById("conn").textContent="ONLINE";
     document.getElementById("vibr").textContent=Number(d.vibr_mag||0).toFixed(2);
     document.getElementById("sound").textContent=d.sound||0;
-    document.getElementById("temp").textContent=d.temp||0;
+    document.getElementById("maxv").textContent=Number(d.max_vibr||0).toFixed(2);
     document.getElementById("upd").textContent=d.last_update||"—";
     document.getElementById("statusTitle").textContent=d.ai_status||"";
-    document.getElementById("info").textContent=`Пороги: вибрация > 1.1 g · шум > 140 · Событий: ${d.event_count||0}`;
+    document.getElementById("info").textContent=`Пороги: лёгкое > 0.7 g · сильное > 1.6 g · Событий: ${d.event_count||0}`;
     const badge=document.getElementById("badge");
+    const level=d.level||"normal";
     const isAnom=!!d.is_anomaly;
     if(isAnom&&!wasAnomaly)playBeep();
     wasAnomaly=isAnom;
-    if(isAnom){badge.className="badge danger";badge.textContent="ОТКЛОНЕНИЕ";document.getElementById("statusDesc").textContent="Зафиксировано отклонение";}
+    if(level==="strong"){badge.className="badge danger";badge.textContent="СИЛЬНОЕ";document.getElementById("statusDesc").textContent="Критическое отклонение";}
+    else if(level==="light"){badge.className="badge warn";badge.textContent="ЛЁГКОЕ";document.getElementById("statusDesc").textContent="Незначительное отклонение";}
     else if((d.ai_status||"").includes("КАЛИБРОВКА")){badge.className="badge";badge.textContent="КАЛИБРОВКА";document.getElementById("statusDesc").textContent="Сбор базы";}
     else{badge.className="badge ok";badge.textContent="НОРМА";document.getElementById("statusDesc").textContent="В пределах профиля";}
     hist.push(Number(d.vibr_mag||0));hist.shift();chart.update("none");
     const logs=d.logs||[];
-    document.getElementById("logs").innerHTML=logs.length?logs.map(l=>`<div style="padding:6px 0;border-bottom:1px solid #1c2a38">${l.time} · ${l.message}<br><span style="font-size:12px">VIB ${l.vibration}</span></div>`).join(""):"Пока пусто";
+    document.getElementById("logs").innerHTML=logs.length?logs.map(l=>`<div style="padding:6px 0;border-bottom:1px solid #1c2a38">${l.time} · ${l.message}</div>`).join(""):"Пока пусто";
   }catch(e){document.getElementById("conn").textContent="OFFLINE";}
 }
 setInterval(update,300);update();
