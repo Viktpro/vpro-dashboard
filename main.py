@@ -1,11 +1,13 @@
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse
+from fastapi.responses import HTMLResponse, Response
 import uvicorn
 from sklearn.ensemble import IsolationForest
 import numpy as np
 from datetime import datetime
 import threading
 import os
+import csv
+import io
 
 app = FastAPI(title="V-PRO")
 
@@ -119,7 +121,7 @@ async def receive_data(request: Request):
                         "sound": sound,
                         "temp": temp
                     })
-                    telemetry_data["logs"] = telemetry_data["logs"][:25]
+                    telemetry_data["logs"] = telemetry_data["logs"][:50]
             else:
                 status_text = "СИСТЕМА В НОРМЕ"
 
@@ -137,6 +139,30 @@ async def receive_data(request: Request):
 async def get_current():
     with lock:
         return dict(telemetry_data)
+
+@app.get("/api/export")
+async def export_logs():
+    with lock:
+        logs = list(telemetry_data["logs"])
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(["Время", "Событие", "Вибрация (g)", "Шум", "Температура (°C)"])
+    for item in reversed(logs):
+        writer.writerow([
+            item.get("time", ""),
+            item.get("message", ""),
+            item.get("vibration", ""),
+            item.get("sound", ""),
+            item.get("temp", "")
+        ])
+
+    filename = f"VPRO_report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": f"attachment; filename={filename}"}
+    )
 
 @app.get("/", response_class=HTMLResponse)
 async def index():
@@ -176,6 +202,7 @@ button { background:#152530; color:#e8f0f7; border:1px solid #2a4555; padding:10
       <span id="conn" style="margin-right:14px;color:#7d8fa3">—</span>
       <button onclick="recalibrate()">Перекалибровать</button>
       <button onclick="toggleSound()" id="soundBtn">Звук: ВЫКЛ</button>
+      <button onclick="downloadReport()">Скачать отчёт</button>
     </div>
   </header>
   <div class="status">
@@ -236,6 +263,10 @@ function toggleSound() {
   soundEnabled = !soundEnabled;
   document.getElementById("soundBtn").textContent = soundEnabled ? "Звук: ВКЛ" : "Звук: ВЫКЛ";
   if (soundEnabled) playShortBeep();
+}
+
+function downloadReport() {
+  window.location.href = "/api/export";
 }
 
 async function recalibrate() {
